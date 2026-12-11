@@ -1,19 +1,26 @@
 name: Build IPK
 
 on:
+  push:
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
-        description: "Версия пакета"
-        default: "0.1.0"
+        description: "Версия пакета (пусто — из build-version.json)"
+        required: false
       release:
-        description: "Номер релиза (должен быть больше, чем у оригинального репозитория)"
-        default: "42-1"
+        description: "Номер сборки (пусто — номер запуска GitHub Actions)"
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
     # Скрипты проекта написаны под Windows PowerShell (пути с "\"), поэтому windows-latest.
     runs-on: windows-latest
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
 
@@ -21,20 +28,68 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Determine package version
+        id: package
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RELEASE: ${{ inputs.release }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $state = Get-Content build-version.json -Raw | ConvertFrom-Json
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -match '^v(\d+(?:\.\d+)*)-(\d+)$') {
+            $version = $Matches[1]
+            $release = $Matches[2]
+          } else {
+            $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { [string]$state.Version }
+            $release = if ($env:INPUT_RELEASE) { $env:INPUT_RELEASE } else { [string](100000 + [long]$env:RUN_NUMBER * 100 + [long]$env:RUN_ATTEMPT) }
+          }
+          if ($version -notmatch '^\d+(?:\.\d+)*$' -or $release -notmatch '^\d+$' -or [long]$release -gt 2147483647) {
+            throw 'Invalid package version or release.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "release=$release" >> $env:GITHUB_OUTPUT
+          "artifact=qwdtt-ipk-$version-$release" >> $env:GITHUB_OUTPUT
+
       - name: Run tests
         shell: pwsh
         run: go test ./...
 
       - name: Build binaries
         shell: pwsh
-        run: ./scripts/build-qwdtt.ps1 -Version "${{ inputs.version }}" -Release "${{ inputs.release }}"
+        run: ./scripts/build-qwdtt.ps1 -Version "${{ steps.package.outputs.version }}" -Release "${{ steps.package.outputs.release }}"
 
       - name: Package IPK
         shell: pwsh
-        run: ./scripts/package-qwdtt.ps1 -Version "${{ inputs.version }}" -Release "${{ inputs.release }}"
+        run: ./scripts/package-qwdtt.ps1 -Version "${{ steps.package.outputs.version }}" -Release "${{ steps.package.outputs.release }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: qwdtt-ipk-${{ inputs.version }}-${{ inputs.release }}
+          name: ${{ steps.package.outputs.artifact }}
           path: dist/ipk/*.ipk
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-assets
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+)*-[0-9]+$ ]] || { echo "Invalid release tag: $RELEASE_TAG" >&2; exit 1; }
+          gh release create "$RELEASE_TAG" release-assets/*.ipk --verify-tag --title "$RELEASE_TAG" --generate-notes --draft
+          gh release edit "$RELEASE_TAG" --draft=false
