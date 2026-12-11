@@ -20,14 +20,22 @@ import (
 // demultiplexer gives every remote UDP endpoint its own PacketConn, which is
 // required for multiple qWDTT clients sharing one DTLS port.
 type wrappedListener struct {
-	inner    dtlsnet.PacketListener
-	keys     []wrapIdentity
-	logs     *LogBook
-	close    sync.Once
-	selected sync.Map
-	conns    sync.Map
-	rawCh    chan rawAccepted
-	closed   chan struct{}
+	inner     dtlsnet.PacketListener
+	keys      []wrapIdentity
+	logs      *LogBook
+	close     sync.Once
+	selected  sync.Map
+	conns     sync.Map
+	rawCh     chan rawAccepted
+	closed    chan struct{}
+	ready     chan acceptedEndpoint
+	acceptErr chan error
+	slots     chan struct{}
+}
+
+type acceptedEndpoint struct {
+	pc   net.PacketConn
+	addr net.Addr
 }
 
 type rawAccepted struct {
@@ -60,6 +68,7 @@ type wrappedConn struct {
 	logs        *LogBook
 	bad         uint32
 	close       sync.Once
+	replay      wrapReplay
 }
 
 func newWrappedListener(addr *net.UDPAddr, keys []wrapIdentity, logs *LogBook) (*wrappedListener, error) {
@@ -76,13 +85,18 @@ func newWrappedListener(addr *net.UDPAddr, keys []wrapIdentity, logs *LogBook) (
 	if err != nil {
 		return nil, fmt.Errorf("wrap UDP listen: %w", err)
 	}
-	return &wrappedListener{
-		inner:  dtlsnet.PacketListenerFromListener(inner),
-		keys:   cloneWrapIdentities(keys),
-		logs:   logs,
-		rawCh:  make(chan rawAccepted, 64),
-		closed: make(chan struct{}),
-	}, nil
+	l := &wrappedListener{
+		inner:     dtlsnet.PacketListenerFromListener(inner),
+		keys:      cloneWrapIdentities(keys),
+		logs:      logs,
+		rawCh:     make(chan rawAccepted, 64),
+		closed:    make(chan struct{}),
+		ready:     make(chan acceptedEndpoint, 64),
+		acceptErr: make(chan error, 1),
+		slots:     make(chan struct{}, 64),
+	}
+	go l.acceptLoop()
+	return l, nil
 }
 
 func cloneWrapIdentities(keys []wrapIdentity) []wrapIdentity {
@@ -94,52 +108,102 @@ func cloneWrapIdentities(keys []wrapIdentity) []wrapIdentity {
 }
 
 func (l *wrappedListener) Accept() (net.PacketConn, net.Addr, error) {
+	select {
+	case endpoint := <-l.ready:
+		return endpoint.pc, endpoint.addr, nil
+	case err := <-l.acceptErr:
+		return nil, nil, err
+	case <-l.closed:
+		return nil, nil, net.ErrClosed
+	}
+}
+
+func (l *wrappedListener) acceptLoop() {
 	for {
 		pc, addr, err := l.inner.Accept()
 		if err != nil {
-			return nil, nil, err
-		}
-		var ssrcBytes [4]byte
-		_, _ = rand.Read(ssrcBytes[:])
-		ssrc := binary.BigEndian.Uint32(ssrcBytes[:])
-		if ssrc == 0 {
-			ssrc = 1
-		}
-		conn := &wrappedConn{
-			inner:      pc,
-			keys:       cloneWrapIdentities(l.keys),
-			state:      NewWrapState(),
-			cfg:        WrapConfig{SSRC: ssrc, PayloadType: 111, PaddingMax: 24},
-			logs:       l.logs,
-			onSelected: func(addr net.Addr, id string) { l.selected.Store(addr.String(), id) },
-			remote:     addr,
-		}
-		l.conns.Store(addr.String(), conn)
-		conn.onClose = func(addr net.Addr) {
-			l.selected.Delete(addr.String())
-			l.conns.Delete(addr.String())
-		}
-		first := make([]byte, 65535)
-		n, firstAddr, err := conn.ReadFrom(first)
-		if err != nil {
-			l.logs.Add("WARN", "[WRAP %s] first packet read failed: %v", addr, err)
-			_ = conn.Close()
-			continue
-		}
-		first = append([]byte(nil), first[:n]...)
-		l.logs.Add("INFO", "[WRAP %s] first payload classified as %s (%d bytes)", addr, firstPayloadKind(first), n)
-		if isRawCommand(first) {
 			select {
-			case l.rawCh <- rawAccepted{pc: conn, remote: addr, first: first}:
-			case <-l.closed:
-				_ = conn.Close()
+			case l.acceptErr <- err:
+			default:
 			}
-			continue
+			return
 		}
-		conn.pending = first
-		conn.pendingAddr = firstAddr
-		return conn, addr, nil
+		select {
+		case l.slots <- struct{}{}:
+			go func() { defer func() { <-l.slots }(); l.classify(pc, addr) }()
+		default:
+			_ = pc.Close()
+		}
 	}
+}
+
+func (l *wrappedListener) classify(pc net.PacketConn, addr net.Addr) {
+	var ssrcBytes [4]byte
+	_, _ = rand.Read(ssrcBytes[:])
+	ssrc := binary.BigEndian.Uint32(ssrcBytes[:])
+	if ssrc == 0 {
+		ssrc = 1
+	}
+	conn := &wrappedConn{
+		inner:      pc,
+		keys:       cloneWrapIdentities(l.keys),
+		state:      NewWrapState(),
+		cfg:        WrapConfig{SSRC: ssrc, PayloadType: 111, PaddingMax: 24},
+		logs:       l.logs,
+		onSelected: func(addr net.Addr, id string) { l.selected.Store(addr.String(), id) },
+		remote:     addr,
+	}
+	l.conns.Store(addr.String(), conn)
+	conn.onClose = func(addr net.Addr) {
+		l.selected.Delete(addr.String())
+		l.conns.Delete(addr.String())
+	}
+	select {
+	case <-l.closed:
+		_ = conn.Close()
+		return
+	default:
+	}
+	first := make([]byte, 65535)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, firstAddr, err := conn.ReadFrom(first)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		l.logs.Add("WARN", "[WRAP %s] first packet read failed: %v", addr, err)
+		_ = conn.Close()
+		return
+	}
+	first = append([]byte(nil), first[:n]...)
+	l.logs.Add("INFO", "[WRAP %s] first payload classified as %s (%d bytes)", addr, firstPayloadKind(first), n)
+	if isRawCommand(first) {
+		select {
+		case l.rawCh <- rawAccepted{pc: conn, remote: addr, first: first}:
+		case <-l.closed:
+			_ = conn.Close()
+		}
+		return
+	}
+	// An endpoint can reappear with packets from a DTLS session that no
+	// longer exists on this server (for example after a network change).
+	// Only a ClientHello can establish a new session; passing application
+	// data to Pion consumes the endpoint until the handshake times out.
+	if !isDTLSClientHello(first) {
+		_ = conn.Close()
+		l.logs.Add("INFO", "[WRAP %s] stale or unknown initial payload discarded", addr)
+		return
+	}
+	conn.pending = first
+	conn.pendingAddr = firstAddr
+	select {
+	case l.ready <- acceptedEndpoint{pc: conn, addr: addr}:
+	case <-l.closed:
+		_ = conn.Close()
+	}
+}
+
+func isDTLSClientHello(payload []byte) bool {
+	// DTLS record header (13 bytes), followed by handshake type ClientHello.
+	return len(payload) >= 14 && payload[0] == 0x16 && payload[13] == 0x01
 }
 
 func isRawCommand(payload []byte) bool {
@@ -239,8 +303,11 @@ func (c *wrappedConn) ReadFrom(p []byte) (int, net.Addr, error) {
 					if n > 1 {
 						pt = int(buf[1] & 0x7f)
 					}
-					c.logs.Add("WARN", "[WRAP %s] inbound rejected: bytes=%d rtpVersion=%d payloadType=%d attempt=%d/5 error=%v", addr, n, buf[0]>>6, pt, atomic.LoadUint32(&c.bad), unwrapErr)
+					c.logs.Add("WARN", "[WRAP %s] inbound rejected: bytes=%d payloadType=%d attempt=%d/5 error=%v", addr, n, pt, atomic.LoadUint32(&c.bad), unwrapErr)
 				}
+				continue
+			}
+			if !c.replay.accept(buf[:n]) {
 				continue
 			}
 			c.mu.Lock()
@@ -259,29 +326,10 @@ func (c *wrappedConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		m, err := unwrapPacket(c.aead, buf[:n], p)
 		if err != nil {
-			// Match the original server: retry all currently active WRAP keys.
-			// This supports a password/profile update without retaining a
-			// permanently poisoned endpoint.
-			for _, identity := range c.keys {
-				candidate, candidateErr := chacha20poly1305.New(identity.key)
-				if candidateErr != nil {
-					continue
-				}
-				if candidateN, candidateErr := unwrapPacket(candidate, buf[:n], p); candidateErr == nil {
-					c.mu.Lock()
-					c.key = append(c.key[:0], identity.key...)
-					c.profileID = identity.id
-					c.state = NewWrapState()
-					c.aead = candidate
-					c.mu.Unlock()
-					if c.onSelected != nil {
-						c.onSelected(addr, identity.id)
-					}
-					c.logs.Add("INFO", "WRAP key updated for %s", addr)
-					return candidateN, addr, nil
-				}
-			}
-			return 0, addr, fmt.Errorf("WRAP unwrap: %w", err)
+			continue
+		}
+		if !c.replay.accept(buf[:n]) {
+			continue
 		}
 		return m, addr, nil
 	}

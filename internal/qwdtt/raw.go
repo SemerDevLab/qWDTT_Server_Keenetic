@@ -33,12 +33,20 @@ type rawRouter struct {
 }
 
 type rawConn struct {
-	conn    net.Conn
-	done    chan struct{}
-	sendCh  chan []byte
-	traffic *ProfileSession
-	stats   *TrafficStats
-	logs    *LogBook
+	conn          net.Conn
+	done          chan struct{}
+	sendCh        chan []byte
+	traffic       *ProfileSession
+	stats         *TrafficStats
+	logs          *LogBook
+	lastIn        atomic.Int64
+	uplink        atomic.Uint64
+	downlink      atomic.Uint64
+	keepalive     atomic.Uint64
+	rejected      atomic.Uint64
+	writeErrors   atomic.Uint64
+	staleSelected atomic.Uint64
+	queueDropped  atomic.Uint64
 }
 
 var rawPacketPool = sync.Pool{New: func() any { return make([]byte, 2048) }}
@@ -184,6 +192,7 @@ func (r *rawRouter) close() { _ = r.file.Close() }
 
 func (r *rawRouter) add(ip string, c net.Conn, traffic *ProfileSession) *rawConn {
 	w := &rawConn{conn: c, done: make(chan struct{}), sendCh: make(chan []byte, 256), traffic: traffic, stats: r.traffic, logs: r.logs}
+	w.lastIn.Store(time.Now().UnixNano())
 	r.mu.Lock()
 	r.sessions[ip] = append(r.sessions[ip], w)
 	r.mu.Unlock()
@@ -195,6 +204,7 @@ func (r *rawRouter) add(ip string, c net.Conn, traffic *ProfileSession) *rawConn
 					return
 				}
 				if _, err := w.conn.Write(packet); err == nil {
+					w.downlink.Add(1)
 					if w.stats != nil {
 						w.stats.AddRX(len(packet))
 					}
@@ -202,6 +212,7 @@ func (r *rawRouter) add(ip string, c net.Conn, traffic *ProfileSession) *rawConn
 						w.traffic.AddRX(len(packet))
 					}
 				} else {
+					w.writeErrors.Add(1)
 					if w.traffic != nil {
 						w.traffic.Touch()
 					}
@@ -216,6 +227,46 @@ func (r *rawRouter) add(ip string, c net.Conn, traffic *ProfileSession) *rawConn
 		}
 	}()
 	return w
+}
+
+// reportActivity shows whether replies are being distributed to inactive
+// sessions without logging packet contents or individual addresses.
+func (r *rawRouter) reportActivity(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		type totals struct {
+			sessions, active                                              int
+			uplink, downlink, keepalive, rejected, errors, stale, dropped uint64
+		}
+		var sum totals
+		now := time.Now()
+		r.mu.Lock()
+		for _, group := range r.sessions {
+			for _, w := range group {
+				sum.sessions++
+				if now.Sub(time.Unix(0, w.lastIn.Load())) <= 20*time.Second {
+					sum.active++
+				}
+				sum.uplink += w.uplink.Load()
+				sum.downlink += w.downlink.Load()
+				sum.keepalive += w.keepalive.Load()
+				sum.rejected += w.rejected.Load()
+				sum.errors += w.writeErrors.Load()
+				sum.stale += w.staleSelected.Load()
+				sum.dropped += w.queueDropped.Load()
+			}
+		}
+		r.mu.Unlock()
+		if sum.sessions > 0 {
+			r.logs.Add("INFO", "[RAW diagnostic] sessions=%d recently_receiving=%d uplink_packets=%d downlink_packets=%d keepalives=%d rejected_source_or_invalid=%d write_errors=%d stale_selected=%d queue_dropped=%d (counters for current sessions)", sum.sessions, sum.active, sum.uplink, sum.downlink, sum.keepalive, sum.rejected, sum.errors, sum.stale, sum.dropped)
+		}
+	}
 }
 
 func (r *rawRouter) remove(ip string, w *rawConn) {
@@ -241,6 +292,22 @@ func (r *rawRouter) remove(ip string, w *rawConn) {
 	close(w.done)
 }
 
+// Select a recently receiving worker if one exists. If all workers are idle,
+// preserve normal round-robin so one-way traffic can still resume the path.
+func selectRawWorker(items []*rawConn, start int, now time.Time) int {
+	if len(items) == 0 {
+		return -1
+	}
+	start %= len(items)
+	for offset := 0; offset < len(items); offset++ {
+		idx := (start + offset) % len(items)
+		if now.Sub(time.Unix(0, items[idx].lastIn.Load())) <= 20*time.Second {
+			return idx
+		}
+	}
+	return start
+}
+
 func (r *rawRouter) downlink(ctx context.Context) {
 	buf := make([]byte, 2048)
 	for {
@@ -261,12 +328,15 @@ func (r *rawRouter) downlink(ctx context.Context) {
 			if r.chunk[dst] <= 0 {
 				r.chunk[dst] = 8
 			}
-			idx := r.rr[dst] % len(items)
+			idx := selectRawWorker(items, r.rr[dst], time.Now())
 			r.chunk[dst]--
 			if r.chunk[dst] == 0 {
 				r.rr[dst] = (idx + 1) % len(items)
 			}
 			item := items[idx]
+			if time.Since(time.Unix(0, item.lastIn.Load())) > 20*time.Second {
+				item.staleSelected.Add(1)
+			}
 			packet := getRawPacket(n)
 			copy(packet, buf[:n])
 			r.mu.Unlock()
@@ -277,6 +347,7 @@ func (r *rawRouter) downlink(ctx context.Context) {
 			default:
 				// Never block TUN reading behind a slow relay. Dropping an
 				// overloaded packet is preferable to adding seconds of latency.
+				item.queueDropped.Add(1)
 				putRawPacket(packet)
 			}
 			if atomic.CompareAndSwapUint32(&r.firstDown, 0, 1) && r.logs != nil {
@@ -315,6 +386,7 @@ func (s Service) startRaw(ctx context.Context, profiles []ConnectionProfile, run
 	}
 	router.logs = s.Logs
 	router.traffic = s.Traffic
+	go router.reportActivity(ctx)
 	port := s.Config.Server.RawPort
 	addr := net.JoinHostPort("0.0.0.0", fmt.Sprint(port))
 	keys := make([]wrapIdentity, 0, len(profiles))
@@ -416,6 +488,7 @@ func (s Service) startRawOnListener(ctx context.Context, profiles []ConnectionPr
 	}
 	router.logs = s.Logs
 	router.traffic = s.Traffic
+	go router.reportActivity(ctx)
 	byID := make(map[string]ConnectionProfile, len(profiles))
 	for _, profile := range profiles {
 		byID[profile.ID] = profile
@@ -500,6 +573,7 @@ func (s Service) handleRaw(ctx context.Context, c net.Conn, router *rawRouter, p
 	s.Logs.Add("INFO", "[RAW profile=%s device=%s] assigned %s", profile.ID, parts[0], ip)
 	w := router.add(ip, c, profileTraffic)
 	defer func() {
+		s.Logs.Add("INFO", "[RAW diagnostic %s] closed uplink_packets=%d downlink_packets=%d keepalives=%d rejected_source_or_invalid=%d write_errors=%d stale_selected=%d queue_dropped=%d", c.RemoteAddr(), w.uplink.Load(), w.downlink.Load(), w.keepalive.Load(), w.rejected.Load(), w.writeErrors.Load(), w.staleSelected.Load(), w.queueDropped.Load())
 		router.remove(ip, w)
 	}()
 	buf := make([]byte, 2048)
@@ -516,6 +590,7 @@ func (s Service) handleRaw(ctx context.Context, c net.Conn, router *rawRouter, p
 			return err
 		}
 		lastActivity = time.Now()
+		w.lastIn.Store(lastActivity.UnixNano())
 		if n > 0 {
 			// Keepalive frames prove that the RAW session is still alive but
 			// must not be written to the TUN device.
@@ -525,14 +600,20 @@ func (s Service) handleRaw(ctx context.Context, c net.Conn, router *rawRouter, p
 			// Raw-клиент держит TURN/WRAP-сессию кадрами 0xFF размером
 			// 25–44 байта. Это не IP-пакеты и их нельзя писать в TUN.
 			if buf[0] == 0xFF {
+				w.keepalive.Add(1)
 				continue
 			}
 			if strings.HasPrefix(string(buf[:n]), "DISCONNECT_RAW:") {
 				return nil
 			}
+			if !rawPacketMatchesIP(buf[:n], ip) {
+				w.rejected.Add(1)
+				continue
+			}
 			if _, err = router.file.Write(buf[:n]); err != nil {
 				return err
 			}
+			w.uplink.Add(1)
 			if router.traffic != nil {
 				router.traffic.AddTX(n)
 			}
@@ -547,6 +628,20 @@ func (s Service) handleRaw(ctx context.Context, c net.Conn, router *rawRouter, p
 		default:
 		}
 	}
+}
+
+// rawPacketMatchesIP prevents one authenticated profile from sending packets
+// with another profile's source address and bypassing source-based policies.
+func rawPacketMatchesIP(packet []byte, assigned string) bool {
+	ip := net.ParseIP(assigned).To4()
+	if ip == nil || len(packet) < 20 || packet[0]>>4 != 4 {
+		return false
+	}
+	headerLen := int(packet[0]&0x0f) * 4
+	if headerLen < 20 || headerLen > len(packet) {
+		return false
+	}
+	return net.IP(packet[12:16]).Equal(ip)
 }
 
 func profileIndex(profiles []ConnectionProfile, id string) int {

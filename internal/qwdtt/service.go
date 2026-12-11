@@ -369,6 +369,11 @@ func (s Service) handleConnection(ctx context.Context, conn net.Conn, profiles m
 	}
 	if strings.HasPrefix(command, "AUTH:") {
 		phase = "auth"
+		parts := strings.SplitN(strings.TrimPrefix(command, "AUTH:"), "|", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] != s.Config.profilePassword(profile) {
+			_, _ = conn.Write([]byte("DENIED:wrong_password"))
+			return
+		}
 		_ = conn.SetReadDeadline(time.Now().Add(connectionSetupTimeout))
 		n, err = conn.Read(buf)
 		if err != nil {
@@ -578,8 +583,14 @@ func (s Service) proxyWG(ctx context.Context, conn net.Conn, first []byte, profi
 	})
 	defer stop()
 	var wg sync.WaitGroup
-	copyLoop := func(dst interface{ Write([]byte) (int, error) }, src interface{ Read([]byte) (int, error) }, refreshReadDeadline func() error, add func(int)) {
+	errors := make(chan error, 2)
+	copyLoop := func(direction string, dst interface{ Write([]byte) (int, error) }, src interface{ Read([]byte) (int, error) }, refreshReadDeadline func() error, add func(int)) {
 		defer wg.Done()
+		var packets, bytes int64
+		fail := func(operation string, err error) {
+			errors <- fmt.Errorf("%s %s: %w (packets=%d bytes=%d)", direction, operation, err, packets, bytes)
+			cancel()
+		}
 		buf := make([]byte, 65535)
 		for {
 			select {
@@ -589,13 +600,13 @@ func (s Service) proxyWG(ctx context.Context, conn net.Conn, first []byte, profi
 			}
 			if refreshReadDeadline != nil {
 				if err := refreshReadDeadline(); err != nil {
-					cancel()
+					fail("deadline", err)
 					return
 				}
 			}
 			n, err := src.Read(buf)
 			if err != nil {
-				cancel()
+				fail("read", err)
 				return
 			}
 			if src == conn && n == 1 && buf[0] == 0xFF {
@@ -605,18 +616,20 @@ func (s Service) proxyWG(ctx context.Context, conn net.Conn, first []byte, profi
 				continue
 			}
 			if _, err = dst.Write(buf[:n]); err != nil {
-				cancel()
+				fail("write", err)
 				return
 			}
+			packets++
+			bytes += int64(n)
 			add(n)
 		}
 	}
 	wg.Add(2)
-	go copyLoop(conn, wgConn, nil, func(n int) {
+	go copyLoop("wireguard-to-client", conn, wgConn, nil, func(n int) {
 		s.Traffic.AddTX(n)
 		profileTraffic.AddTX(n)
 	})
-	go copyLoop(wgConn, conn, func() error {
+	go copyLoop("client-to-wireguard", wgConn, conn, func() error {
 		// Pion's UDP listener demultiplexes clients by remote IP:port.  A
 		// vanished mobile client therefore has to be closed explicitly;
 		// otherwise a later ClientHello from the same endpoint remains stuck
@@ -627,5 +640,10 @@ func (s Service) proxyWG(ctx context.Context, conn net.Conn, first []byte, profi
 		profileTraffic.AddRX(n)
 	})
 	wg.Wait()
-	return nil
+	select {
+	case err := <-errors:
+		return err
+	default:
+		return nil
+	}
 }

@@ -29,6 +29,38 @@ type WrapState struct {
 	keySet    bool
 }
 
+// wrapReplay remembers recent authenticated RTP nonces per endpoint. A bounded
+// FIFO allows reordering and sequence rollover without trusting RTP timestamps.
+type wrapReplay struct {
+	seen  map[[10]byte]struct{}
+	ring  [4096][10]byte
+	next  int
+	count int
+}
+
+func (r *wrapReplay) accept(wire []byte) bool {
+	if len(wire) < 12 {
+		return false
+	}
+	var nonce [10]byte
+	copy(nonce[:], wire[2:12])
+	if r.seen == nil {
+		r.seen = make(map[[10]byte]struct{})
+	}
+	if _, exists := r.seen[nonce]; exists {
+		return false
+	}
+	if r.count == len(r.ring) {
+		delete(r.seen, r.ring[r.next])
+	} else {
+		r.count++
+	}
+	r.ring[r.next] = nonce
+	r.next = (r.next + 1) % len(r.ring)
+	r.seen[nonce] = struct{}{}
+	return true
+}
+
 func NewWrapState() *WrapState {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
