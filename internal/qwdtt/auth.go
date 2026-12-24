@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"strings"
 	"sync"
 	"time"
@@ -75,8 +76,15 @@ func authenticateKeenetic(ctx context.Context, login, password string) error {
 			}
 		}
 	}
-	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	url := "http://" + host + "/auth"
+	return authenticateRouter(ctx, "http://"+host+"/auth", login, password)
+}
+
+func authenticateRouter(ctx context.Context, url, login, password string) error {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Jar: jar, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -85,12 +93,17 @@ func authenticateKeenetic(ctx context.Context, login, password string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
+	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		return errInvalidWebCredentials
+	}
+	for _, header := range resp.Header.Values("WWW-Authenticate") {
+		for _, part := range strings.Split(header, ",") {
+			fields := strings.Fields(part)
+			if len(fields) > 0 && strings.EqualFold(fields[0], "x-ndw4-interactive") {
+				return loginNDW4(ctx, client, url, login, password)
+			}
+		}
 	}
 	challenge, realm := resp.Header.Get("X-NDM-Challenge"), resp.Header.Get("X-NDM-Realm")
 	if challenge == "" || realm == "" {
@@ -104,17 +117,11 @@ func authenticateKeenetic(ctx context.Context, login, password string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for _, c := range resp.Cookies() {
-		req.AddCookie(c)
-	}
 	resp, err = client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return errInvalidWebCredentials
-	}
 	if resp.StatusCode != http.StatusOK {
 		return errInvalidWebCredentials
 	}
