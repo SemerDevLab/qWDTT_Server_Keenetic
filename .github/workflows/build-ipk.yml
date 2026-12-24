@@ -21,8 +21,11 @@ jobs:
     runs-on: windows-latest
     outputs:
       artifact: ${{ steps.package.outputs.artifact }}
+      tag: ${{ steps.package.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
 
       - uses: actions/setup-go@v6
         with:
@@ -38,11 +41,28 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           $state = Get-Content build-version.json -Raw | ConvertFrom-Json
-          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -match '^v(\d+(?:\.\d+)*)-(\d+)$') {
+          $publish = $false
+          if ($env:EVENT -eq 'push' -and $env:REF -eq 'refs/heads/main') {
+            $previous = $null
+            if ($env:BEFORE -notmatch '^0+$') {
+              $json = git show "$($env:BEFORE):build-version.json"
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot read previous build-version.json' }
+              $previous = ($json -join "`n").TrimStart([char]0xFEFF) | ConvertFrom-Json
+            }
+            $publish = [string]$state.Version -ne [string]$previous.Version -or [string]$state.Release -ne [string]$previous.Release
+          }
+          if ($publish) {
+            $version = [string]$state.Version
+            $release = [string]$state.Release
+          } elseif ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -cmatch '^v(\d+(?:\.\d+)*)-(\d+)$') {
             $version = $Matches[1]
             $release = $Matches[2]
+            $publish = $env:EVENT -eq 'push'
           } else {
             $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { [string]$state.Version }
             $release = if ($env:INPUT_RELEASE) { $env:INPUT_RELEASE } else { [string](100000 + [long]$env:RUN_NUMBER * 100 + [long]$env:RUN_ATTEMPT) }
@@ -53,6 +73,7 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "release=$release" >> $env:GITHUB_OUTPUT
           "artifact=qwdtt-ipk-$version-$release" >> $env:GITHUB_OUTPUT
+          if ($publish) { "tag=v$version-$release" >> $env:GITHUB_OUTPUT }
 
       - name: Run tests
         shell: pwsh
@@ -73,8 +94,9 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && needs.build.outputs.tag != ''
     needs: build
+    concurrency: release-${{ needs.build.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -87,9 +109,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+)*-[0-9]+$ ]] || { echo "Invalid release tag: $RELEASE_TAG" >&2; exit 1; }
-          gh release create "$RELEASE_TAG" release-assets/*.ipk --verify-tag --title "$RELEASE_TAG" --generate-notes --draft
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" | jq -r --arg ref "refs/tags/$RELEASE_TAG" '.[] | select(.ref == $ref) | .object.sha')
+            if [[ -z "$refs" ]]; then
+              gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
+            elif [[ "$refs" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $RELEASE_TAG already exists on another commit. Increase the release number."
+              exit 1
+            fi
+          fi
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" == false ]]; then
+              echo "$RELEASE_TAG is already published"
+              exit 0
+            fi
+            gh release upload "$RELEASE_TAG" release-assets/*.ipk --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/*.ipk --verify-tag --title "$RELEASE_TAG" --generate-notes --draft
+          fi
           gh release edit "$RELEASE_TAG" --draft=false
