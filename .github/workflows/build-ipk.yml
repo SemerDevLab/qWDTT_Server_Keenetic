@@ -22,9 +22,9 @@ jobs:
     outputs:
       artifact: ${{ steps.package.outputs.artifact }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
@@ -66,7 +66,7 @@ jobs:
         shell: pwsh
         run: ./scripts/package-qwdtt.ps1 -Version "${{ steps.package.outputs.version }}" -Release "${{ steps.package.outputs.release }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.package.outputs.artifact }}
           path: dist/ipk/*.ipk
@@ -79,7 +79,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: ${{ needs.build.outputs.artifact }}
           path: release-assets
